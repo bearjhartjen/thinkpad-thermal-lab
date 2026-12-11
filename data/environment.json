@@ -1,0 +1,10 @@
+{
+ "kernel": "7.3.8-300.fc45.x86_64",
+ "cpu": "Intel Core i5-1145G7 (Tiger Lake, 4 cores / 8 threads)",
+ "cpufreq_driver": "intel_pstate (HWP)",
+ "governor": "powersave",
+ "energy_performance_preference": "balance_performance",
+ "platform_profile": "balanced",
+ "stress_ng": "stress-ng, version 0.22.02 (gcc 16.2.1, x86_64 Linux 7.3.8-300.fc45.x86_64)",
+ "python": "Python 3.15.2"
+}
