@@ -32,12 +32,18 @@ The interface is `/proc/acpi/ibm/fan`, mirrored by the `thinkpad` hwmon device (
 
 `scripts/measure.py` runs as root, stops any fan daemon, disables the EC watchdog, drives each fan level directly through `/proc/acpi/ibm/fan`, and samples every 2 s: CPU package temperature, per-core and EC sensor temperatures, NVMe temperature, fan RPM, the EC's reported level, package power (Intel RAPL) and average core clock.
 
-- **A** - fan RPM per EC level at idle
-- **B** - the EC's own automatic curve under sustained CPU load
-- **C** - steady state at fixed fan levels under the same load
-- **D** - `platform_profile` comparison (performance vs balanced) at a fixed level
+- **A** - fan levels at idle: drive each level and record RPM. Tests whether the levels actually differ and produces the level-to-RPM map.
+- **B** - firmware baseline: hand control back to the EC under sustained CPU load and record what it does on its own.
+- **C** - thermal capacity per level: fix a level under the same load and wait for steady state. How many watts can that level hold, at what temperature? That ratio is the level's thermal resistance.
+- **D** - power-profile effect: same fan level, different ACPI `platform_profile`, which isolates the power-limit effect from the fan effect.
 
 Load is `stress-ng --cpu N`. A temperature guard aborts any run at 97 C, and automatic fan control is always restored afterwards. Level 0 is deliberately not tested: the EC overrides a stopped fan once the machine is warm, so it is not a usable "silent" state.
+
+## AI involvement
+
+This project was made by AI agents (SubQ Savant 1.4 running in OpenCode) working on the reference machine. The agents wrote the measurement and analysis code, ran the tests as root, collected the samples, and generated the tables and charts from the raw data.
+
+The tests the agents designed and ran are the phases described above: A checks that each EC fan level really changes speed; B records the firmware's own policy as a baseline; C measures the thermal resistance of each level under sustained load; D isolates the effect of the ACPI platform profile; and `dynamics.py` steps the fan between levels to measure its response time. Every number in this README comes from `data/samples.jsonl` and `data/dynamics.jsonl`, the unedited output of those runs.
 
 ## Fan RPM per EC level
 
@@ -122,4 +128,4 @@ Every ThinkPad has a different RPM table and EC sensor block, so run the measure
 
 ## License
 
-Scripts and data: MIT. Measured on a single machine - treat the numbers as one data point, not a spec sheet.
+Code and data: CC0 1.0 (public domain dedication) - use it for anything, no attribution required. Measured on a single machine - treat the numbers as one data point, not a spec sheet.
