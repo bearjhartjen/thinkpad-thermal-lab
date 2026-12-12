@@ -11,19 +11,27 @@ stress-ng for the load phases.
 
 Example:
     sudo python3 measure.py --phases abcd --out data
-    sudo python3 measure.py --phases c --levels-c 2,3,4 --out data-levels
+    sudo python3 measure.py --phases c --levels-c 2,3,4,5,6,disengaged --out data-levels
+    sudo python3 measure.py --dry-run
 
-Output: <out>/samples.jsonl (one JSON object per sample) and
-<out>/summary.json (per-phase medians).
+Output: <out>/samples.jsonl (one JSON object per sample), <out>/samples.csv
+(the same, flattened), <out>/summary.json (per-phase medians) and
+<out>/environment.json (what the machine was running).
 
 Safety: any run is aborted above --max-temp (default 97 C), the EC watchdog
-is disabled only while measuring, and automatic fan control is restored on
-exit (optionally restarting a fan daemon like fanthink).
+is disabled only while measuring and re-armed afterwards, automatic fan
+control is restored on exit (also on SIGTERM/SIGHUP), and a fan daemon is
+stopped and restarted around the run when one is detected.
 """
 import argparse
+import csv
 import glob
 import json
 import os
+import platform
+import shlex
+import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -31,6 +39,15 @@ import time
 
 FAN = "/proc/acpi/ibm/fan"
 MODPARAM = "/sys/module/thinkpad_acpi/parameters/fan_control"
+PROFILE_CHOICES = "/sys/firmware/acpi/platform_profile_choices"
+DEFAULT_WATCHDOG = 60
+FAN_SERVICES = ("fanthink", "thinkfan")
+CSV_FIELDS = ["ts", "phase", "level", "profile", "temp_c", "ec_temp_c",
+              "rpm", "ec_level", "watts", "mhz"]
+
+
+class TempGuard(RuntimeError):
+    """The temperature guard tripped; the run is aborted."""
 
 
 def log(msg):
@@ -46,6 +63,13 @@ def fan_info():
             if sep:
                 info[key.strip()] = value.strip()
     return info
+
+
+def safe_int(value, default=0):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 def write_fan(cmd):
@@ -71,6 +95,7 @@ def hwmon_values(name):
                     out[os.path.basename(path).replace("_input", "")] = int(fh.read()) / 1000.0
             except OSError:
                 pass
+        break
     return out
 
 
@@ -128,6 +153,14 @@ def platform_profile():
         return None
 
 
+def platform_profile_choices():
+    try:
+        with open(PROFILE_CHOICES) as fh:
+            return fh.read().split()
+    except OSError:
+        return []
+
+
 def set_platform_profile(name):
     with open("/sys/firmware/acpi/platform_profile", "w") as fh:
         fh.write(name)
@@ -135,20 +168,23 @@ def set_platform_profile(name):
 
 class PowerMeter:
     def __init__(self):
-        self.last = rapl()
+        self.last = None
+        self.wrap = None
         self.at = time.time()
 
     def watts(self):
         energy, wrap = rapl()
-        if energy is None or self.last[0] is None:
+        if energy is None:
             return None
         now = time.time()
-        delta = energy - self.last[0]
-        if delta < 0:
-            delta += wrap
+        if self.last is None:
+            self.last, self.wrap, self.at = energy, wrap, now
+            return None
+        delta = energy - self.last
+        if delta < 0 and self.wrap:
+            delta += self.wrap
         dt = now - self.at
-        self.last = (energy, wrap)
-        self.at = now
+        self.last, self.wrap, self.at = energy, wrap, now
         return round(delta / 1e6 / dt, 2) if dt > 0 else None
 
 
@@ -158,7 +194,12 @@ class Lab:
         self.args = args
         self.out = args.out
         os.makedirs(self.out, exist_ok=True)
-        self.samples = open(os.path.join(self.out, "samples.jsonl"), "w")
+        self.samples_path = os.path.join(self.out, "samples.jsonl")
+        if (os.path.exists(self.samples_path) and os.path.getsize(self.samples_path)
+                and not args.append and not args.force):
+            raise SystemExit("%s already exists; use --append, --force or --out DIR"
+                             % self.samples_path)
+        self.samples = open(self.samples_path, "a" if args.append else "w")
         self.summary = {}
         self.pm = PowerMeter()
 
@@ -175,7 +216,7 @@ class Lab:
             "coretemp": hwmon_values("coretemp"),
             "thinkpad": hwmon_values("thinkpad"),
             "nvme": hwmon_values("nvme"),
-            "rpm": int(info.get("speed", 0)),
+            "rpm": safe_int(info.get("speed", 0)),
             "ec_level": info.get("level"),
             "watts": self.pm.watts(),
             "mhz": cpu_mhz(),
@@ -196,13 +237,15 @@ class Lab:
         t0 = time.time()
         while time.time() - t0 < max_wait:
             temp = pkg_temp()
+            if temp is not None and temp >= self.args.max_temp:
+                raise TempGuard("still %.1f C while cooling" % temp)
             if temp is not None and temp <= target:
                 return temp
             time.sleep(5)
         return pkg_temp()
 
     def stress(self, seconds):
-        return subprocess.Popen(self.args.load.split() + ["--timeout", str(seconds)],
+        return subprocess.Popen(shlex.split(self.args.load) + ["--timeout", str(seconds)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def run_load(self, phase, level, profile, seconds, tag=""):
@@ -210,6 +253,10 @@ class Lab:
         write_fan("level " + str(level))
         time.sleep(3)
         proc = self.stress(seconds)
+        time.sleep(2)
+        if proc.poll() is not None:
+            raise RuntimeError("load command exited immediately (exit %s): %s"
+                               % (proc.returncode, self.args.load))
         rows = []
         t0 = time.time()
         while proc.poll() is None:
@@ -223,6 +270,8 @@ class Lab:
                 break
             time.sleep(2)
         proc.wait()
+        if not rows:
+            raise RuntimeError("no samples collected - is the load command working?")
         tail = rows[-15:] if len(rows) >= 15 else rows
         stats = {}
         for key in ("temp", "rpm", "watts", "mhz"):
@@ -230,7 +279,8 @@ class Lab:
             if vals:
                 stats[key] = round(statistics.median(vals), 1)
         stats["n_tail"] = len(tail)
-        stats["max_temp"] = max((r["temp"] or 0) for r in rows) if rows else None
+        temps = [r["temp"] for r in rows if r["temp"] is not None]
+        stats["max_temp"] = max(temps) if temps else None
         log("%s level=%s profile=%s -> %s" % (phase, level, profile, stats))
         time.sleep(10)
         return stats
@@ -262,17 +312,19 @@ def phase_a(lab):
         rpms, temps = [], []
         for _ in range(6):
             info = fan_info()
-            rpms.append(int(info.get("speed", 0)))
+            rpms.append(safe_int(info.get("speed", 0)))
             temps.append(pkg_temp())
             time.sleep(1.5)
         table[level] = {
             "rpm_median": int(statistics.median(rpms)),
             "rpm_samples": rpms,
-            "temp": temps[-1],
+            "temp": statistics.median([t for t in temps if t is not None])
+                    if any(t is not None for t in temps) else None,
         }
-        log("level %s -> %s RPM (temp %.1f)" %
-            (level, table[level]["rpm_median"], temps[-1] or 0))
-        if lab.guard({"temp": temps[-1]}):
+        log("level %s -> %s RPM (temp %s)" %
+            (level, table[level]["rpm_median"],
+             "n/a" if table[level]["temp"] is None else "%.1f" % table[level]["temp"]))
+        if lab.guard({"temp": table[level]["temp"]}):
             break
     lab.summary["fan_table"] = table
     write_fan("level auto")
@@ -304,8 +356,13 @@ def phase_d(lab):
     log("D: platform profile comparison at a fixed level")
     out = {}
     original = platform_profile()
+    choices = platform_profile_choices()
     try:
         for profile in ["performance", "balanced"]:
+            if choices and profile not in choices:
+                log("profile %s not supported here (choices: %s), skipping"
+                    % (profile, " ".join(choices)))
+                continue
             try:
                 set_platform_profile(profile)
             except OSError as exc:
@@ -314,53 +371,202 @@ def phase_d(lab):
             out[profile] = lab.run_load("D", lab.args.profile_level, profile,
                                         lab.args.duration)
     finally:
-        try:
-            set_platform_profile(original)
-        except OSError:
-            pass
+        if original is not None:
+            try:
+                set_platform_profile(original)
+            except OSError:
+                pass
     lab.summary["profile_load"] = out
 
 
 # -------------------------------------------------------------------- main
-def main(argv):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--phases", default="abcd", help="subset of 'abcd' (default: abcd)")
-    parser.add_argument("--out", default="data", help="output directory (default: data)")
-    parser.add_argument("--duration", type=int, default=150, help="load seconds per run")
-    parser.add_argument("--levels-c", default="5,6,disengaged",
-                        help="comma-separated levels tested under load in phase C")
-    parser.add_argument("--profile-level", default="6",
-                        help="fan level used in phase D (default: 6)")
-    parser.add_argument("--cool-level", default="6",
-                        help="fan level used while waiting for cooldown")
-    parser.add_argument("--max-temp", type=float, default=97.0,
-                        help="abort threshold in C (default 97)")
-    parser.add_argument("--load", default="stress-ng --cpu %d" % (os.cpu_count() or 4),
-                        help="load command (default: stress-ng --cpu N)")
-    parser.add_argument("--service", default="",
-                        help="optional fan daemon to stop/restart (e.g. fanthink)")
-    args = parser.parse_args(argv)
+def parse_phases(text):
+    text = text.lower()
+    bad = sorted(set(text) - set("abcd"))
+    if bad or not text:
+        raise argparse.ArgumentTypeError("phases must be a subset of 'abcd', got %r" % text)
+    return "".join(dict.fromkeys(text))
 
+
+def parse_level(value):
+    value = str(value).strip()
+    if value in ("auto", "disengaged", "full-speed"):
+        return value
+    if value.isdigit() and 0 <= int(value) <= 7:
+        return value
+    raise argparse.ArgumentTypeError("invalid fan level: %r" % value)
+
+
+def parse_levels(text):
+    return [parse_level(part) for part in str(text).split(",") if part.strip()]
+
+
+def bounded(value, low, high):
+    value = float(value)
+    if not low <= value <= high:
+        raise argparse.ArgumentTypeError("must be between %s and %s" % (low, high))
+    return value
+
+
+def positive_int(value):
+    value = int(value)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
+
+
+def preflight(args):
+    problems = []
     if os.geteuid() != 0:
-        log("must run as root (writes %s)" % FAN)
-        return 3
+        problems.append("must run as root (writes %s)" % FAN)
     if not os.path.exists(FAN):
-        log("%s not found - is this a ThinkPad with thinkpad_acpi?" % FAN)
-        return 3
+        problems.append("%s not found - is this a ThinkPad with thinkpad_acpi?" % FAN)
     try:
         with open(MODPARAM) as fh:
             if fh.read().strip() != "Y":
-                log("thinkpad_acpi fan_control is off; reload it with "
-                    "'modprobe thinkpad_acpi fan_control=1' (or set it in modprobe.d)")
-                return 3
+                problems.append("thinkpad_acpi fan_control is off; reload it with "
+                                "'modprobe thinkpad_acpi fan_control=1' "
+                                "(or set it in modprobe.d)")
     except OSError:
-        log("cannot read %s" % MODPARAM)
+        problems.append("cannot read %s" % MODPARAM)
+    command = shlex.split(args.load)[0]
+    if shutil.which(command) is None:
+        problems.append("load command not found: %s" % command)
+    return problems
+
+
+def resolve_service(name):
+    if name in ("", "none"):
+        return None
+    if name != "auto":
+        return name
+    for candidate in FAN_SERVICES:
+        try:
+            result = subprocess.run(["systemctl", "is-active", "--quiet", candidate],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            return None
+        if result.returncode == 0:
+            return candidate
+    return None
+
+
+def install_signal_handlers():
+    def handler(signum, _frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGHUP, handler)
+
+
+def environment():
+    def read(path):
+        try:
+            with open(path) as fh:
+                return fh.read().strip()
+        except OSError:
+            return None
+
+    cpu = None
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    try:
+        stress = subprocess.run(["stress-ng", "--version"], capture_output=True,
+                                text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        stress = None
+    return {
+        "kernel": platform.release(),
+        "cpu": cpu,
+        "governor": read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        "energy_performance_preference": read(
+            "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
+        "platform_profile": platform_profile(),
+        "stress_ng": stress,
+        "python": platform.python_version(),
+        "date": time.strftime("%Y-%m-%d"),
+    }
+
+
+def write_csv(src, dst):
+    with open(dst, "w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=CSV_FIELDS, extrasaction="ignore",
+                                lineterminator="\n")
+        writer.writeheader()
+        with open(src) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                row["temp_c"] = row.pop("temp", None)
+                row["ec_temp_c"] = row.pop("ec_temp", None)
+                writer.writerow(row)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--phases", type=parse_phases, default="abcd",
+                        help="subset of 'abcd' (default: abcd)")
+    parser.add_argument("--out", default="data", help="output directory (default: data)")
+    parser.add_argument("--duration", type=positive_int, default=150,
+                        help="load seconds per run (default 150)")
+    parser.add_argument("--levels-c", type=parse_levels, default=parse_levels("4,5,6,disengaged"),
+                        help="comma-separated levels tested under load in phase C "
+                             "(default: 4,5,6,disengaged; use 2,3,4,5,6,disengaged for a full curve)")
+    parser.add_argument("--profile-level", type=parse_level, default="6",
+                        help="fan level used in phase D (default: 6)")
+    parser.add_argument("--cool-level", type=parse_level, default="6",
+                        help="fan level used while waiting for cooldown (default: 6)")
+    parser.add_argument("--max-temp", type=bounded, default=97.0,
+                        help="abort threshold in C (default 97)")
+    parser.add_argument("--load", default="stress-ng --cpu %d --metrics-brief" % (os.cpu_count() or 4),
+                        help="load command (default: stress-ng --cpu N --metrics-brief)")
+    parser.add_argument("--service", default="auto",
+                        help="fan daemon to stop/restart (default: auto-detect fanthink or thinkfan)")
+    parser.add_argument("--append", action="store_true",
+                        help="append to an existing samples.jsonl instead of refusing")
+    parser.add_argument("--force", action="store_true",
+                        help="overwrite an existing samples.jsonl")
+    parser.add_argument("--no-csv", action="store_true",
+                        help="do not write samples.csv next to samples.jsonl")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="check prerequisites and print the plan, touch nothing")
+    parser.add_argument("--yes", action="store_true",
+                        help="do not wait for confirmation before stressing the CPU")
+    args = parser.parse_args(argv)
+    args.max_temp = float(args.max_temp)
+
+    problems = preflight(args)
+    if problems:
+        for problem in problems:
+            log(problem)
         return 3
 
+    service = resolve_service(args.service)
+    if args.dry_run:
+        log("prerequisites: OK")
+        log("phases: %s, duration: %ss, levels-c: %s"
+            % (args.phases, args.duration, ",".join(args.levels_c)))
+        log("fan daemon: %s" % (service or "none detected"))
+        log("output: %s" % os.path.abspath(args.out))
+        log("dry run - nothing was changed")
+        return 0
+
+    if not args.yes and sys.stdin.isatty():
+        input("This runs CPU stress and drives the fan. Press Enter to continue, "
+              "Ctrl-C to abort... ")
+
     lab = Lab(args)
-    if args.service:
-        log("stopping %s" % args.service)
-        subprocess.run(["systemctl", "stop", args.service], check=False)
+    install_signal_handlers()
+    if service:
+        log("stopping %s" % service)
+        subprocess.run(["systemctl", "stop", service], check=False)
     try:
         write_fan("watchdog 0")
         if "a" in args.phases:
@@ -371,17 +577,28 @@ def main(argv):
             phase_c(lab)
         if "d" in args.phases:
             phase_d(lab)
+    except (TempGuard, RuntimeError) as exc:
+        log("aborted: %s" % exc)
+        return 4
     finally:
         log("restoring automatic control")
         try:
             write_fan("level auto")
         except OSError:
             pass
-        if args.service:
-            subprocess.run(["systemctl", "start", args.service], check=False)
+        try:
+            write_fan("watchdog %d" % DEFAULT_WATCHDOG)
+        except OSError:
+            pass
+        if service:
+            subprocess.run(["systemctl", "start", service], check=False)
         lab.samples.close()
         with open(os.path.join(lab.out, "summary.json"), "w") as fh:
             json.dump(lab.summary, fh, indent=1)
+        with open(os.path.join(lab.out, "environment.json"), "w") as fh:
+            json.dump(environment(), fh, indent=1)
+        if not args.no_csv:
+            write_csv(lab.samples_path, os.path.join(lab.out, "samples.csv"))
         log("done; summary in %s/summary.json" % lab.out)
     return 0
 

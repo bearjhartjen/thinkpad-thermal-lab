@@ -1,12 +1,11 @@
-# fanthink - optimized EC fan curve for ThinkPad T14 Gen 2i (20W1, i5-1145G7)
+# fanthink - EC fan curve for ThinkPad T14 Gen 2i (20W1, i5-1145G7)
 #
-# Built from measurements on this exact chassis (see thinkpad-thermal-lab):
-#   level 1  2326 RPM    level 5  4089 RPM
-#   level 2  2877 RPM    level 6  4494 RPM
-#   level 3  3118 RPM    level 7  4488 RPM  (same as 6 - not used)
-#   level 4  3418 RPM    disengaged  6122 RPM
+# The curve installed on the reference machine. RPM per level and thermal
+# capacity are measured in this repo: see README.md and data/summary.json.
+# fanthink itself is a separate local daemon (MIT) and is not included here;
+# this file documents the curve. examples/thinkfan.yaml is an equivalent
+# starting point for thinkfan.
 #
-# At ~20 W sustained, level 5 holds ~72 C, level 6 ~70 C and disengaged ~64 C.
 # The curve keeps level 5 as the sustained workhorse, reserves level 6 for
 # higher temperatures and disengaged for heat spikes only.
 

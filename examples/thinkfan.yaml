@@ -1,0 +1,35 @@
+# thinkfan example for a ThinkPad T14 Gen 2i (20W1) - a starting point, not drop-in.
+#
+# This maps the measured curve in ../fanthink.toml onto thinkfan's level
+# syntax. Verified against thinkfan's thinkfan.conf(5) and examples (thinkfan
+# 2.x). Adjust the thresholds to your own measurements: every ThinkPad EC
+# has a different RPM table.
+#
+#   sudo cp examples/thinkfan.yaml /etc/thinkfan.yaml
+#   sudo systemctl disable --now fanthink thermald   # only one controller
+#   sudo systemctl enable --now thinkfan
+#
+# thinkfan has no smoothing, down-hold timer or minimum boost hold: its
+# hysteresis comes from overlapping lower/upper bounds. fanthink has those
+# features; use whichever you trust.
+
+sensors:
+  # CPU package temperature: the thinkpad hwmon block, temp1_input.
+  - hwmon: /sys/class/hwmon
+    name: thinkpad
+    indices: [1]
+
+fans:
+  # tpacpi is the only fan driver that can express "auto" and "disengaged".
+  - tpacpi: /proc/acpi/ibm/fan
+
+levels:
+  # [speed, lower bound, upper bound]. Overlapping bounds = hysteresis.
+  # Below 42 C the first level runs; above 88 C the last one does.
+  - ["level 1", 0, 48]
+  - ["level 2", 42, 54]
+  - ["level 3", 48, 60]
+  - ["level 4", 54, 68]
+  - ["level 5", 60, 78]
+  - ["level 6", 72, 88]
+  - ["level disengaged", 84, 105]
